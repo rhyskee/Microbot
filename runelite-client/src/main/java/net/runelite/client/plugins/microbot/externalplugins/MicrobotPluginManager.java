@@ -65,6 +65,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.StandardCopyOption;
 import java.lang.reflect.InvocationTargetException;
 import java.net.Proxy;
 import java.net.ProxySelector;
@@ -941,8 +942,21 @@ public class MicrobotPluginManager {
                 return false;
             }
 
+            Optional<java.nio.file.Path> localJar = microbotPluginClient.resolveLocalJarFile(manifest, versionToDownload);
+            if (localJar.isPresent())
+            {
+                java.nio.file.Files.copy(localJar.get(), pluginFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                log.info("Plugin {} (version {}) copied from local hub {}", internalName, versionToDownload, localJar.get());
+
+                String authoritativeHash = calculateHash(internalName);
+                if (!Strings.isNullOrEmpty(authoritativeHash)) {
+                    rememberInstalledPluginVersion(internalName, versionToDownload, authoritativeHash);
+                }
+                return true;
+            }
+
             HttpUrl jarUrl = microbotPluginClient.getJarURL(manifest, versionToDownload);
-            if (jarUrl == null || !jarUrl.isHttps()) {
+            if (jarUrl == null || !MicrobotPluginHubConfig.isAllowedJarUrl(jarUrl)) {
                 log.error("Invalid JAR URL for plugin {}", internalName);
                 return false;
             }
