@@ -45,6 +45,41 @@ Local setup, build commands, and script authoring entry points.
 - Queryable terminal guardrail: `./gradlew :client:runUnitTests --tests net.runelite.client.plugins.microbot.threadsafety.QueryableTerminalGuardrailTest`
 - Offline API lookup: `./microbot-cli ct <method>`
 
+## Local Microbot-Hub Development
+
+Point the client at a local [Microbot-Hub](https://github.com/chsami/Microbot-Hub) checkout instead of the published GitHub Pages manifest:
+
+```bash
+./gradlew :client:runDebug -Dmicrobot.pluginhub.dir=/path/to/Microbot-Hub
+```
+
+The Hub panel reads `plugins.json` from that directory and installs JARs from local paths such as `jars/<artifact>-<version>.jar` or a plugin's `build/libs/` output. You can also serve the same folder over HTTP:
+
+```bash
+./gradlew :client:runDebug -Dmicrobot.pluginhub.url=http://127.0.0.1:8080/
+```
+
+With the Agent Server enabled, hub plugin sources can be hot-deployed without rebuilding the client:
+
+```bash
+curl -sS -X POST -H "X-Agent-Token: $(cat ~/.microbot/agent-token)" \
+  -H 'Content-Type: application/json' \
+  -d '{"internalName":"MyPlugin"}' \
+  http://127.0.0.1:8081/scripts/deploy/hub
+
+# After editing sources in the local hub checkout:
+curl -sS -X POST -H "X-Agent-Token: $(cat ~/.microbot/agent-token)" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"MyPlugin"}' \
+  http://127.0.0.1:8081/scripts/deploy/hub/reload
+```
+
+| Property / env | Purpose |
+|----------------|---------|
+| `-Dmicrobot.pluginhub.dir` / `MICROBOT_PLUGINHUB_DIR` | Local hub checkout root (reads `plugins.json` from disk) |
+| `-Dmicrobot.pluginhub.url` / `MICROBOT_PLUGINHUB_URL` | HTTP base URL for `plugins.json` and remote JARs |
+| `-Dmicrobot.pluginhub.releases.url` | Override GitHub releases download base |
+
 ## Additional References
 - Installation steps and launcher notes: `docs/installation.md`
 - API guide and examples: `runelite-client/src/main/java/net/runelite/client/plugins/microbot/api`

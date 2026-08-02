@@ -42,6 +42,9 @@ import javax.inject.Inject;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -54,13 +57,6 @@ import java.util.Set;
 @Slf4j
 public class MicrobotPluginClient
 {
-    private static final HttpUrl MICROBOT_PLUGIN_HUB_URL = HttpUrl.parse("https://chsami.github.io/Microbot-Hub/");
-    private static final HttpUrl MICROBOT_PLUGIN_RELEASES_URL = HttpUrl.parse(
-        "https://github.com/chsami/Microbot-Hub/releases/download/latest-release/"
-    );
-    private static final HttpUrl MICROBOT_PLUGIN_RELEASES_API_URL = HttpUrl.parse(
-        "https://api.github.com/repos/chsami/Microbot-Hub/releases"
-    );
     private static final String GITHUB_TOKEN_ENV = "GITHUB_TOKEN";
     private static final String ASSET_EXTENSION = ".jar";
     private static final String PLUGINS_JSON_PATH = "plugins.json";
@@ -76,11 +72,18 @@ public class MicrobotPluginClient
     }
 
     /**
-     * Downloads the plugin manifest from the Microbot Hub
+     * Downloads the plugin manifest from the configured Microbot Hub target.
      */
     public List<MicrobotPluginManifest> downloadManifest() throws IOException
     {
-        HttpUrl manifestUrl = MICROBOT_PLUGIN_HUB_URL.newBuilder()
+        Path localHubDir = MicrobotPluginHubConfig.localHubDirectory();
+        if (localHubDir != null)
+        {
+            return readLocalManifest(localHubDir);
+        }
+
+        HttpUrl hubBase = MicrobotPluginHubConfig.hubBaseUrl();
+        HttpUrl manifestUrl = hubBase.newBuilder()
             .addPathSegment(PLUGINS_JSON_PATH)
             .build();
 
@@ -110,6 +113,25 @@ public class MicrobotPluginClient
      */
     public BufferedImage downloadIcon(String iconUrl) throws IOException
     {
+        if (Strings.isNullOrEmpty(iconUrl))
+        {
+            return null;
+        }
+
+        Path localHubDir = MicrobotPluginHubConfig.localHubDirectory();
+        if (localHubDir != null)
+        {
+            Optional<Path> localIcon = MicrobotPluginHubPaths.resolveRelativePath(localHubDir, iconUrl);
+            if (localIcon.isPresent())
+            {
+                byte[] bytes = Files.readAllBytes(localIcon.get());
+                synchronized (ImageIO.class)
+                {
+                    return ImageIO.read(new ByteArrayInputStream(bytes));
+                }
+            }
+        }
+
         HttpUrl url = HttpUrl.parse(iconUrl);
         if (url == null)
         {
@@ -119,7 +141,6 @@ public class MicrobotPluginClient
         try (Response res = okHttpClient.newCall(new Request.Builder().url(url).build()).execute())
         {
             byte[] bytes = res.body().bytes();
-            // We don't stream so the lock doesn't block the edt trying to load something at the same time
             synchronized (ImageIO.class)
             {
                 return ImageIO.read(new ByteArrayInputStream(bytes));
@@ -128,22 +149,34 @@ public class MicrobotPluginClient
     }
 
     /**
-     * Returns the URL for downloading a plugin JAR
+     * Returns the URL for downloading a plugin JAR, or {@code null} when the JAR
+     * should be resolved from the local hub directory instead.
      */
     public HttpUrl getJarURL(MicrobotPluginManifest manifest, String versionOverride)
     {
         String artifactId = resolveArtifactId(manifest);
         String version = !Strings.isNullOrEmpty(versionOverride) ? versionOverride : manifest.getVersion();
 
+        Path localHubDir = MicrobotPluginHubConfig.localHubDirectory();
+        if (localHubDir != null)
+        {
+            Optional<Path> localJar = MicrobotPluginHubPaths.resolveJarFile(localHubDir, manifest, version);
+            if (localJar.isPresent())
+            {
+                return null;
+            }
+        }
+
         if (!Strings.isNullOrEmpty(manifest.getDownloadUrl()))
         {
             return HttpUrl.parse(manifest.getDownloadUrl());
         }
 
-        if (MICROBOT_PLUGIN_RELEASES_URL != null && !Strings.isNullOrEmpty(artifactId) && !Strings.isNullOrEmpty(version))
+        HttpUrl releasesBase = MicrobotPluginHubConfig.releasesBaseUrl();
+        if (releasesBase != null && !Strings.isNullOrEmpty(artifactId) && !Strings.isNullOrEmpty(version))
         {
             String fileName = buildAssetFileName(artifactId, version);
-            return MICROBOT_PLUGIN_RELEASES_URL.newBuilder()
+            return releasesBase.newBuilder()
                 .addPathSegment(fileName)
                 .build();
         }
@@ -152,12 +185,25 @@ public class MicrobotPluginClient
     }
 
     /**
+     * Resolves a plugin JAR from the configured local hub directory, if present.
+     */
+    public Optional<Path> resolveLocalJarFile(MicrobotPluginManifest manifest, String versionOverride)
+    {
+        Path localHubDir = MicrobotPluginHubConfig.localHubDirectory();
+        if (localHubDir == null || manifest == null)
+        {
+            return Optional.empty();
+        }
+
+        String version = !Strings.isNullOrEmpty(versionOverride) ? versionOverride : manifest.getVersion();
+        return MicrobotPluginHubPaths.resolveJarFile(localHubDir, manifest, version);
+    }
+
+    /**
      * Gets download counts for plugins
      */
     public Map<String, Integer> getPluginCounts() throws IOException
     {
-        // This would need to be implemented if your backend supports tracking download counts
-        // For now, we'll return an empty map
         return Map.of();
     }
 
@@ -166,12 +212,13 @@ public class MicrobotPluginClient
      */
     public JsonArray fetchAllReleases() throws IOException
     {
-        if (MICROBOT_PLUGIN_RELEASES_API_URL == null)
+        HttpUrl releasesApiUrl = MicrobotPluginHubConfig.releasesApiUrl();
+        if (releasesApiUrl == null)
         {
             return new JsonArray();
         }
 
-        HttpUrl releasesUrl = MICROBOT_PLUGIN_RELEASES_API_URL.newBuilder()
+        HttpUrl releasesUrl = releasesApiUrl.newBuilder()
             .addQueryParameter("per_page", "100")
             .build();
 
@@ -317,8 +364,36 @@ public class MicrobotPluginClient
 
     public List<String> fetchAvailableVersions(MicrobotPluginManifest manifest) throws IOException
     {
+        if (MicrobotPluginHubConfig.isLocalDirectoryMode())
+        {
+            if (manifest != null && !Strings.isNullOrEmpty(manifest.getVersion()))
+            {
+                return List.of(manifest.getVersion());
+            }
+            return Collections.emptyList();
+        }
+
         JsonArray releases = fetchAllReleases();
         return parseVersionsFromReleases(manifest, releases);
+    }
+
+    private List<MicrobotPluginManifest> readLocalManifest(Path localHubDir) throws IOException
+    {
+        Path manifestFile = localHubDir.resolve(PLUGINS_JSON_PATH);
+        if (!Files.isRegularFile(manifestFile))
+        {
+            throw new IOException("Local hub manifest not found: " + manifestFile);
+        }
+
+        String json = Files.readString(manifestFile, StandardCharsets.UTF_8);
+        try
+        {
+            return gson.fromJson(json, new TypeToken<List<MicrobotPluginManifest>>(){}.getType());
+        }
+        catch (JsonSyntaxException ex)
+        {
+            throw new IOException("Failed to parse local plugin manifest", ex);
+        }
     }
 
     private Request.Builder withGithubHeaders(Request.Builder builder)
@@ -364,7 +439,7 @@ public class MicrobotPluginClient
     private String extractVersionFromAsset(String assetName, String normalizedArtifact)
     {
         String lower = assetName.toLowerCase(Locale.ROOT);
-        int prefixLength = normalizedArtifact.length() + 1; // hyphen
+        int prefixLength = normalizedArtifact.length() + 1;
         int suffixLength = ASSET_EXTENSION.length();
         if (lower.length() <= prefixLength + suffixLength)
         {
